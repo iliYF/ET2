@@ -1,4 +1,4 @@
-﻿const Version = '2026-10-08 22:23:27';
+﻿const Version = '2026-11-24 19:46:56';
 let config_JSON, 缓存SOCKS5白名单 = null, 调试日志打印 = false;
 let SOCKS5白名单 = ['*tapecontent.net', '*cloudatacdn.com', '*loadshare.org', '*cdn-centaurus.com', 'scholar.google.com'];
 const Pages静态页面 = 'https://edt-pages.github.io', EDT_版本号 = Number(String(Version).replace(/\D+/g, ''));
@@ -53,7 +53,12 @@ export default {
 			if (env.GO2SOCKS5) SOCKS5白名单 = [...new Set(SOCKS5白名单.concat(await 整理成数组(env.GO2SOCKS5)))];
 			缓存SOCKS5白名单 = SOCKS5白名单;
 		} else SOCKS5白名单 = 缓存SOCKS5白名单;
-		if (访问路径 === 'version') {// 版本信息接口
+
+		if (访问路径 === 'api/v1/session' || 访问路径 === 'api/v1/ws' ||
+			(url.pathname === '/' && url.searchParams.has('bridge') && (request.method === 'GET' || request.method === 'HEAD'))) {
+			const SECRET = 'dd' + userID.replace(/-/g, ''), BOOT = await MD5MD5(userID + url.hostname + 加密秘钥);
+			return 飞机票务处理请求(request, SECRET, BOOT);
+		} else if (访问路径 === 'version') {// 版本信息接口
 			const 请求UUID = (url.searchParams.get('uuid') || '').toLowerCase();
 			if (uuidRegex.test(请求UUID)) {
 				const 目标UUID = String(userID).toLowerCase();
@@ -4802,6 +4807,7 @@ function 获取传输协议配置(配置 = {}) {
 		"xPaddingHeader": 本机标识头,
 		"xPaddingKey": 本机标识键
 	};
+	if (配置.连接复用.启用 === true) 叉混淆JSON.xmux = 配置.连接复用.xmux;
 	return {
 		type: 是gRPC ? (配置.gRPC模式 === 'multi' ? 'grpc&mode=multi' : 'grpc&mode=gun') : (配置.传输协议 === 'xhttp' ? `xhttp&mode=stream-one&extra=${encodeURIComponent(JSON.stringify(叉混淆JSON))}` : 'ws'),
 		路径字段名: 是gRPC ? 'serviceName' : 'path',
@@ -5598,6 +5604,14 @@ async function DoH查询(域名, 记录类型, DoH解析服务 = "https://cloudf
 
 async function 读取config_JSON(env, hostname, userID, UA = "Mozilla/5.0", 重置配置 = false) {
 	const _p = 特征码字典[0];
+	const xmux默认值 = {
+		maxConnections: 4,
+		maxConcurrency: 0,
+		cMaxReuseTimes: 0,
+		hMaxRequestTimes: 0,
+		hMaxReusableSecs: 3600,
+		hKeepAlivePeriod: 0
+	}
 	const host = hostname, Ali_DoH = "https://dns.alidns.com/dns-query", ECH_SNI = "cloudflare-ech.com", 占位符 = '{{IP:PORT}}', 初始化开始时间 = performance.now(), 默认配置JSON = {
 		TIME: new Date().toISOString(),
 		HOST: host,
@@ -5617,6 +5631,10 @@ async function 读取config_JSON(env, hostname, userID, UA = "Mozilla/5.0", 重�
 		ECHConfig: {
 			DNS: Ali_DoH,
 			SNI: ECH_SNI,
+		},
+		连接复用: {
+			启用: false,
+			xmux: xmux默认值
 		},
 		SS: {
 			加密方式: "aes-128-gcm",
@@ -5713,6 +5731,7 @@ async function 读取config_JSON(env, hostname, userID, UA = "Mozilla/5.0", 重�
 		config_JSON = 默认配置JSON;
 	}
 
+	if (!config_JSON.连接复用) config_JSON.连接复用 = { 启用: false, xmux: xmux默认值 };
 	if (!config_JSON.订阅转换配置.SUBLIST) config_JSON.订阅转换配置.SUBLIST = false;
 	if (!config_JSON.订阅转换配置.UDP) config_JSON.订阅转换配置.UDP = false;
 	if (!config_JSON.订阅转换配置.XUDP) config_JSON.订阅转换配置.XUDP = false;
@@ -6644,6 +6663,964 @@ async function html1101(host, 访问IP) {
 </body>
 </html>`;
 }
+
+///////////////////////////////////////////////////////飞机票务入口///////////////////////////////////////////////
+
+const 飞机票务处理请求 = (() => {
+	const CFG = { dnPack: 32768, upPack: 20480, dnMs: 1 };
+
+	const textEncoder = new TextEncoder();
+	const textDecoder = new TextDecoder();
+	const emptyBytes = new Uint8Array(0);
+	const badHeadPrefixes = new Set(["HEAD", "POST", "GET ", "OPTI"]);
+	// @ts-ignore
+	const webCrypto = globalThis.crypto;
+	const hmacKeyCache = new Map();
+	const sessionLeases = new Map();
+
+	const respond = (body = null, status = 404) => new Response(body, { status });
+
+	function toBytes(v) {
+		if (v instanceof Uint8Array && v.constructor === Uint8Array) return v;
+		if (v instanceof ArrayBuffer) return new Uint8Array(v);
+		if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+		throw TypeError();
+	}
+
+	const copyBytes = v => toBytes(v).slice();
+
+	function concatBytes(...args) {
+		const parts = args.filter(v => v?.byteLength).map(toBytes);
+		const out = new Uint8Array(parts.reduce((total, part) => total + part.byteLength, 0));
+		let o = 0;
+		for (const part of parts) {
+			out.set(part, o);
+			o += part.byteLength;
+		}
+		return out;
+	}
+
+	function base64UrlEncode(v) {
+		const b = v instanceof Uint8Array ? v : new Uint8Array(v);
+		return btoa(String.fromCharCode(...b)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+	}
+
+	const base64UrlDecode = v => {
+		const s = v.replaceAll("-", "+").replaceAll("_", "/");
+		return Uint8Array.from(atob(s + "=".repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
+	};
+
+	const randomBytes = n => webCrypto.getRandomValues(new Uint8Array(n));
+
+	const releaseWindow = st => {
+		const { wake: resume } = st;
+		st.wake = null;
+		resume?.();
+	};
+
+	const isFrameType = t => t === 1 || t === 2 || t === 3 || t === 4 || t === 17;
+
+	function encodeFrame(type, sid, data = emptyBytes) {
+		const payload = toBytes(data);
+		if (!isFrameType(type) || !Number.isInteger(sid) || sid < 0 || sid > 0xffffff) throw RangeError();
+		if (payload.byteLength > 1048576) throw RangeError();
+		const frame = new Uint8Array(8 + payload.byteLength);
+		frame[0] = type;
+		frame[1] = sid >>> 16;
+		frame[2] = sid >>> 8;
+		frame[3] = sid;
+		new DataView(frame.buffer).setUint32(4, payload.byteLength, false);
+		frame.set(payload, 8);
+		return frame;
+	}
+
+	function readFrames(v) {
+		const buf = toBytes(v);
+		const list = [];
+		for (let o = 0; o < buf.byteLength;) {
+			if (buf.byteLength - o < 8) throw Error();
+			const type = buf[o];
+			if (!isFrameType(type)) throw Error();
+			const view = new DataView(buf.buffer, buf.byteOffset + o, buf.byteLength - o);
+			const frameSid = buf[o + 1] << 16 | buf[o + 2] << 8 | buf[o + 3];
+			const n = view.getUint32(4, false);
+			if (n > 1048576) throw Error();
+			const total = 8 + n;
+			if (buf.byteLength - o < total) throw Error();
+			list.push({ type, sid: frameSid, payload: buf.subarray(o + 8, o + total) });
+			o += total;
+			if (list.length > 4096) throw Error();
+		}
+		return list;
+	}
+
+	function validateFrame(frame) {
+		const { type, payload: data } = frame;
+		if (type === 1 || type === 3) {
+			if (data.byteLength) throw Error();
+			return 0;
+		}
+		if (type === 2) {
+			if (!data.byteLength) throw Error();
+			return 0;
+		}
+		if (type === 4) {
+			const buf = toBytes(data);
+			if (buf.byteLength !== 4) throw Error();
+			const n = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+			if (!n) throw Error();
+			return n;
+		}
+		throw Error();
+	}
+
+	function parseClientHead(head) {
+		const modeRaw = new DataView(head.buffer, head.byteOffset, head.byteLength).getUint32(56, true);
+		const mode = modeRaw === 0xefefefef ? 239 : modeRaw === 0xeeeeeeee ? 238 : modeRaw === 0xdddddddd ? 221 : 0;
+		if (!mode) throw Error();
+		const dcRaw = (((head[60] | head[61] << 8) << 16) >> 16);
+		const target = Math.abs(dcRaw) - 1;
+		if (target < 0 || target >= 5) throw Error();
+		return { mode, target, media: dcRaw < 0 };
+	}
+
+	function buildServerHead(mode, target, media) {
+		const head = new Uint8Array(64);
+		do {
+			webCrypto.getRandomValues(head);
+		} while (head[0] === 239 || badHeadPrefixes.has(textDecoder.decode(head.subarray(0, 4))) ||
+			head.subarray(4, 8).every(v => v === 0));
+		head.fill(mode, 56, 60);
+		new DataView(head.buffer).setInt16(60, (target + 1) * (media ? -1 : 1), true);
+		return head;
+	}
+
+	function parseSecret(v, keepTag = false) {
+		const raw = String(v || "").trim().toLowerCase();
+		if (!/^(?:[0-9a-f]{32}|(?:dd|ee|ef)[0-9a-f]{32})$/.test(raw)) throw Error();
+		const hex = keepTag && raw.length === 34 && raw.startsWith("dd") ? raw : raw.slice(-32);
+		return Uint8Array.from({ length: hex.length / 2 }, (_, i) => Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16));
+	}
+
+	function normalizeHost(v) {
+		const host = String(v || "").trim().toLowerCase().replace(/\.$/, "");
+		const labels = host.split(".");
+		if (!host.includes(".") || host.length > 253 || host.includes(":") ||
+			labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+			throw Error();
+		}
+		return host;
+	}
+
+	const importHmacKey = (raw, id) => {
+		let key = hmacKeyCache.get(id);
+		if (!key) {
+			key = webCrypto.subtle.importKey("raw", toBytes(raw), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+			hmacKeyCache.set(id, key);
+		}
+		return key;
+	};
+
+	const hmac = async (key, v) => new Uint8Array(await webCrypto.subtle.sign("HMAC", await key, toBytes(v)));
+
+	async function computeTag(boot, kind, body) {
+		const buf = concatBytes(textEncoder.encode(`${kind}\n`), body);
+		return (await hmac(importHmacKey(textEncoder.encode(boot), `token:${boot}`), buf)).slice(0, 16);
+	}
+
+	async function issueToken(boot, kind, expAt, nonce) {
+		const body = new Uint8Array(16);
+		const expSec = Math.ceil(expAt / 1000);
+		new DataView(body.buffer).setUint32(0, expSec, false);
+		body.set(nonce, 4);
+		const out = new Uint8Array(32);
+		out.set(body);
+		out.set(await computeTag(boot, kind, body), body.byteLength);
+		return base64UrlEncode(out);
+	}
+
+	async function verifyToken(v, boot, kind, raw) {
+		if (typeof v !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(v)) return false;
+		try {
+			raw = base64UrlDecode(v);
+		} catch {
+			return false;
+		}
+		if (raw.byteLength !== 32 || base64UrlEncode(raw) !== v) return false;
+		const headPart = raw.slice(0, 16);
+		const sigPart = raw.slice(headPart.byteLength);
+		const exp = new DataView(headPart.buffer, headPart.byteOffset, headPart.byteLength).getUint32(0, false);
+		if (exp <= Math.floor(Date.now() / 1000)) return false;
+		const expect = await computeTag(boot, kind, headPart);
+		let diff = sigPart.byteLength ^ expect.byteLength;
+		for (let i = 0; i < expect.length; i++) diff |= sigPart[i] ^ expect[i];
+		return diff === 0;
+	}
+
+	const createLease = token => ({
+		expires: new DataView(base64UrlDecode(token).buffer).getUint32(0) * 1000,
+		active: new Set(),
+		used: new Set(),
+		deleted: false,
+	});
+
+	async function matchBridgeRequest(url, secret, acc) {
+		if (url.pathname !== "/" || url.search.length !== 51) return null;
+		const cap = url.search.slice(8);
+		if (url.search !== `?bridge=${cap}` || !/^[A-Za-z0-9_-]{43}$/.test(cap)) return null;
+		const host = normalizeHost(url.hostname);
+		const key = importHmacKey(parseSecret(secret, true), `bridge:${String(secret).trim().toLowerCase()}`);
+		const expect = base64UrlEncode(await hmac(key, textEncoder.encode(`tdesktop-web-proxy-bridge-v1\n${host}`)));
+		if (cap.length !== expect.length) return null;
+		acc = 0;
+		for (let i = 0; i < expect.length; i++) acc |= cap.charCodeAt(i) ^ expect.charCodeAt(i);
+		return acc === 0 ? host : null;
+	}
+
+	function advanceCounter(ctr, n) {
+		let carry = n;
+		for (let i = ctr.length - 1; i >= 0 && carry; i--) {
+			const sum = ctr[i] + (carry & 255);
+			ctr[i] = sum & 255;
+			carry = Math.floor(carry / 256) + Math.floor(sum / 256);
+		}
+		if (carry) throw Error();
+	}
+
+	const createCtrCipher = (key, ctr) => {
+		let iv = copyBytes(ctr);
+		let tail = emptyBytes;
+		const ready = webCrypto.subtle.importKey("raw", toBytes(key), { name: "AES-CTR" }, false, ["encrypt"]);
+		const crypt = async v => {
+			const b = toBytes(v);
+			if (!b.byteLength) return new Uint8Array(0);
+			const aesKey = await ready;
+			if (!tail.byteLength && !(b.byteLength % 16)) {
+				const raw = new Uint8Array(await webCrypto.subtle.encrypt(
+					{ name: "AES-CTR", counter: iv.slice(), length: 128 }, aesKey, b));
+				advanceCounter(iv, b.byteLength / 16);
+				return raw;
+			}
+			if (b.byteLength <= tail.byteLength) {
+				const out = new Uint8Array(b.byteLength);
+				for (let i = 0; i < b.byteLength; i++) out[i] = b[i] ^ tail[i];
+				tail = tail.slice(b.byteLength);
+				return out;
+			}
+			const skip = tail.byteLength ? 16 - tail.byteLength : 0;
+			const counter = iv.slice();
+			if (skip) for (let i = counter.length - 1; i >= 0; i--) if (counter[i]--) break;
+			const end = skip + b.byteLength;
+			const block = new Uint8Array(Math.ceil(end / 16) * 16);
+			block.set(b, skip);
+			const raw = new Uint8Array(await webCrypto.subtle.encrypt(
+				{ name: "AES-CTR", counter, length: 128 }, aesKey, block));
+			tail = raw.slice(end);
+			advanceCounter(iv, block.byteLength / 16 - (skip ? 1 : 0));
+			return raw.subarray(skip, end);
+		};
+		return { crypt };
+	};
+
+	async function createHeaderCipher(head, secret, reverse) {
+		const block = copyBytes(toBytes(head).subarray(8, 56));
+		if (reverse) block.reverse();
+		const aesKey = secret.byteLength
+			? new Uint8Array(await webCrypto.subtle.digest("SHA-256", concatBytes(block.subarray(0, 32), secret)))
+			: block.subarray(0, 32);
+		return createCtrCipher(aesKey, block.subarray(32, 48));
+	}
+
+	async function buildWireHead(head) {
+		const cr = await createHeaderCipher(head, emptyBytes, false);
+		const wire = await cr.crypt(head);
+		wire.set(toBytes(head).subarray(0, 56));
+		return { wire, cipher: cr };
+	}
+
+	async function dialTelegram({ target, media, signal }) {
+		const dc = target + 1;
+		for (const host of [
+			`kws${dc}${media ? "-1" : ""}.web.telegram.org`,
+			`kws${dc}${media ? "" : "-1"}.web.telegram.org`,
+		]) {
+			if (signal?.aborted) throw Error();
+			const endpoint = `wss://${host}/apiws`;
+			let conn;
+			try {
+				conn = createWire(new WebSocket(endpoint, "binary"), 7500, signal);
+				await conn.ready;
+				if (signal?.aborted) throw Error();
+				return conn;
+			} catch (err) {
+				conn?.close();
+				if (signal?.aborted) throw err;
+			}
+		}
+		throw Error();
+	}
+
+	const createWire = (ws, ms, signal) => {
+		const q = [];
+		const wait = [];
+		let h = 0;              // 队列读指针（不用 shift，避免 O(n) 搬移）
+		let qBytes = 0;         // 队列中待读字节总数
+		let closed = false;     // 逻辑关闭（不再收发）
+		let dead = false;       // 彻底销毁（幂等保护）
+		let up = false;         // WebSocket open 事件是否已到达
+		let fault = null;       // 首个错误对象，用于 write 抛出原始原因
+		let pWake = null;       // pack 的聚合等待唤醒器
+		let pNeed;              // pack 期望的字节数（达到即唤醒，不必等定时器）
+		let openTimer;
+		let readyOk;
+		let readyBad;
+		const ready = new Promise((ok, bad) => {
+			readyOk = ok;
+			readyBad = bad;
+		});
+
+		const onAbort = () => {
+			end(Error());
+			close();
+		};
+
+		const onOpen = () => {
+			if (closed) return;
+			if (ws.protocol !== "binary") {
+				end(Error());
+				close();
+				return;
+			}
+			up = true;
+			clearTimeout(openTimer);
+			readyOk(api);
+		};
+
+		const onData = v => {
+			if (closed) return;
+			const b = v instanceof Uint8Array ? v : new Uint8Array(v);
+			if (!b.byteLength) return;
+			const waiter = wait.shift();
+			if (waiter) {
+				waiter.resolve(b);
+			} else {
+				q.push(b);
+				qBytes += b.byteLength;
+				if (pWake && (qBytes >= pNeed || b.byteLength >= CFG.dnPack)) pWake();
+			}
+		};
+
+		const end = (err = null) => {
+			if (closed) return;
+			closed = true;
+			fault = err;
+			clearTimeout(openTimer);
+			signal?.removeEventListener("abort", onAbort);
+			if (!up) readyBad(err || Error());
+			pWake?.();
+			for (const waiter of wait.splice(0)) err ? waiter.reject(err) : waiter.resolve(null);
+		};
+
+		const write = async v => {
+			await ready;
+			if (closed) throw fault || Error();
+			ws.send(toBytes(v));
+		};
+
+		const take = async () => {
+			await ready;
+			if (h < q.length) {
+				const msg = q[h];
+				q[h++] = null;
+				qBytes -= msg.byteLength;
+				trim();
+				return msg;
+			}
+			if (fault) throw fault;
+			if (closed) return null;
+			return new Promise((ok, bad) => wait.push({ resolve: ok, reject: bad }));
+		};
+
+		const pack = async () => {
+			const first = await take();
+			if (dead) return null;
+			if (!first || first.byteLength >= CFG.dnPack) return first;
+			if (!closed && qBytes < CFG.dnPack - first.byteLength) {
+				await new Promise(ok => {
+					pNeed = CFG.dnPack - first.byteLength;
+					const timer = setTimeout(() => pWake?.(), CFG.dnMs);
+					pWake = () => {
+						clearTimeout(timer);
+						pWake = null;
+						ok();
+					};
+				});
+			}
+			if (dead) return null;
+			let n = first.byteLength;
+			let end = h;
+			while (end < q.length && n + q[end].byteLength <= CFG.dnPack) n += q[end++].byteLength;
+			if (end === h) return first;
+			const b = new Uint8Array(n);
+			b.set(first);
+			let o = first.byteLength;
+			while (h < end) {
+				const part = q[h];
+				q[h++] = null;
+				b.set(part, o);
+				o += part.byteLength;
+				qBytes -= part.byteLength;
+			}
+			trim();
+			return b;
+		};
+
+		const trim = () => {
+			if (h === q.length) {
+				q.length = 0;
+				h = 0;
+			} else if (h >= 256 && h * 2 >= q.length) {
+				q.splice(0, h);
+				h = 0;
+			}
+		};
+
+		const close = () => {
+			if (dead) return;
+			dead = true;
+			if (!closed) end();
+			q.length = h = qBytes = 0;
+			try {
+				ws.close(1000);
+			} catch {
+			}
+		};
+
+		const api = {
+			ready, write, readPack: pack, close, get closed() {
+				return closed;
+			}
+		};
+
+		ws.binaryType = "arraybuffer";
+		ws.addEventListener("open", onOpen);
+		ws.addEventListener("message", e => onData(e.data));
+		ws.addEventListener("error", () => end(Error()));
+		ws.addEventListener("close", e => end(e?.code && e.code !== 1000 ? Error() : null));
+		openTimer = setTimeout(() => {
+			end(Error());
+			close();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted) onAbort();
+		return api;
+	};
+
+	const createPacketizer = mode => {
+		let tail = emptyBytes;
+		const push = v => {
+			const b = toBytes(v);
+			if (b.byteLength) tail = tail.byteLength ? concatBytes(tail, b) : b;
+			const pkts = [];
+			let o = 0;
+			for (; ;) {
+				const avail = tail.byteLength - o;
+				let hLen;
+				let pLen;
+				if (mode === 239) {
+					if (avail < 1) break;
+					let words = tail[o] & 127;
+					if (words === 127) {
+						if (avail < 4) break;
+						words = tail[o + 1] | tail[o + 2] << 8 | tail[o + 3] << 16;
+						hLen = 4;
+					} else {
+						hLen = 1;
+					}
+					pLen = words * 4;
+				} else {
+					if (avail < 4) break;
+					pLen = new DataView(tail.buffer, tail.byteOffset + o, 4).getUint32(0, true) & 0x7fffffff;
+					hLen = 4;
+				}
+				if (!pLen || pLen > 8388608) throw Error();
+				const total = hLen + pLen;
+				if (avail < total) break;
+				pkts.push(tail.subarray(o, o + total));
+				o += total;
+			}
+			if (o) tail = o === tail.byteLength ? emptyBytes : tail.slice(o);
+			if (tail.byteLength > 8388612) throw Error();
+			return pkts;
+		};
+		const clear = () => {
+			tail = emptyBytes;
+		};
+		return { push, clear };
+	};
+
+	const createStream = ({ secret, emit, onClose }) => {
+		let hdr = emptyBytes;   // 尚未凑满 64 字节的客户端混淆头
+		let cIn = null;         // 客户端 → Worker：解密
+		let cOut = null;        // Worker → 客户端：加密
+		let kIn = null;         // Telegram → Worker：解密
+		let kOut = null;        // Worker → Telegram：加密
+		let peer = null;        // 上游连接（createWire 实例）
+		let pkt = null;         // MTProto 分包器
+		let init = false;       // 混淆头是否已处理完
+		let closed = false;
+		let chain = Promise.resolve();
+		const ac = new AbortController();
+		const pendingWrites = new Set();  // 已入链但尚未被消费的上行作业
+
+		const push = v => {
+			if (closed) return Promise.reject(Error());
+			const job = { bytes: toBytes(v) };
+			pendingWrites.add(job);
+			chain = chain.then(async () => {
+				if (closed) throw Error();
+				if (!job.bytes) return job.result;
+				const jobs = [job];
+				let n = job.bytes.byteLength;
+				for (const next of pendingWrites) {
+					if (next === job) continue;
+					if (n >= CFG.upPack || n + next.bytes.byteLength > CFG.upPack) break;
+					n += next.bytes.byteLength;
+					jobs.push(next);
+				}
+				const b = jobs.length === 1 ? job.bytes : concatBytes(...jobs.map(x => x.bytes));
+				for (const item of jobs) {
+					pendingWrites.delete(item);
+					item.bytes = null;
+				}
+				const out = await feed(b);
+				for (const item of jobs) item.result = out;
+				return out;
+			});
+			return chain;
+		};
+
+		const feed = async b => {
+			if (closed) throw Error();
+			if (init && peer.closed) return false;
+			if (!b.byteLength) return;
+			if (!init) {
+				const need = 64 - hdr.byteLength;
+				if (b.byteLength < need) {
+					hdr = concatBytes(hdr, b);
+					return;
+				}
+				hdr = concatBytes(hdr, b.subarray(0, need));
+				await start();
+				const rest = b.subarray(need);
+				if (rest.byteLength) return write(rest);
+				return;
+			}
+			return write(b);
+		};
+
+		const start = async () => {
+			const raw = hdr;
+			const cr = await createHeaderCipher(raw, secret, false);
+			const plain = await cr.crypt(raw);
+			if (closed) return;
+			const info = parseClientHead(plain);
+			const head = buildServerHead(info.mode, info.target, info.media);
+			const [cw, out, kr] = await Promise.all([
+				createHeaderCipher(raw, secret, true),
+				buildWireHead(head),
+				createHeaderCipher(head, emptyBytes, true),
+			]);
+			if (closed) return;
+			const kws = await dialTelegram({ target: info.target, media: info.media, signal: ac.signal });
+			if (closed) {
+				kws.close();
+				return;
+			}
+			peer = kws;
+			cIn = cr;
+			cOut = cw;
+			kOut = out.cipher;
+			kIn = kr;
+			pkt = createPacketizer(info.mode);
+			await kws.write(out.wire);
+			if (closed) return;
+			hdr = emptyBytes;
+			init = true;
+			pump().catch(() => close());
+		};
+
+		const write = async raw => {
+			if (closed || peer.closed) return false;
+			const plain = await cIn.crypt(raw);
+			if (closed || peer.closed) return false;
+			const pkts = pkt.push(plain);
+			for (let start = 0; start < pkts.length;) {
+				let end = start + 1;
+				let groupLength = pkts[start].byteLength;
+				while (end < pkts.length && groupLength + pkts[end].byteLength <= CFG.upPack) {
+					groupLength += pkts[end++].byteLength;
+				}
+				const first = pkts[start];
+				const b = end === start + 1 ? first : new Uint8Array(first.buffer, first.byteOffset, groupLength);
+				if (closed || peer.closed) return false;
+				const wire = await kOut.crypt(b);
+				for (let o = 0; start < end; start++) {
+					if (closed || peer.closed) return false;
+					const chunkLength = pkts[start].byteLength;
+					try {
+						await peer.write(wire.subarray(o, o + chunkLength));
+					} catch (err) {
+						if (closed || peer.closed) return false;
+						throw err;
+					}
+					o += chunkLength;
+				}
+			}
+		};
+
+		const pump = async () => {
+			while (!closed) {
+				const b = await peer.readPack();
+				if (closed) return;
+				if (!b) return close();
+				const plain = await kIn.crypt(b);
+				if (closed) return;
+				const raw = await cOut.crypt(plain);
+				if (closed) return;
+				await emit(raw);
+			}
+		};
+
+		const close = () => {
+			if (closed) return;
+			closed = true;
+			ac.abort();
+			try {
+				peer?.close();
+			} catch {
+			}
+			for (const job of pendingWrites) job.bytes = null;
+			pendingWrites.clear();
+			hdr = emptyBytes;
+			pkt?.clear();
+			cIn = cOut = kIn = kOut = peer = null;
+			try {
+				onClose();
+			} catch {
+			}
+		};
+
+		return { push, close };
+	};
+
+	const createSession = ({ secret, sid, onClose, lease }) => {
+		let sock = null;
+		let closed = false;
+		let tx = Promise.resolve();  // 下行发送串行化链
+		let cur = null;              // 当前流状态
+
+		const attach = ws => {
+			if (sock || closed) throw Error();
+			sock = ws;
+			ws.accept({ allowHalfOpen: true });
+			ws.binaryType = "arraybuffer";
+			ws.addEventListener("message", e => {
+				if (closed) return;
+				try {
+					onMessage(e.data);
+				} catch {
+					closeSession(1008);
+				}
+			});
+			ws.addEventListener("close", () => closeSession());
+			ws.addEventListener("error", () => closeSession());
+		};
+
+		const onMessage = v => {
+			if (closed) return;
+			if (lease?.deleted) return closeSession(1000);
+			if (typeof v === "string") throw Error();
+			const b = v instanceof Uint8Array ? v : new Uint8Array(v);
+			if (!b.byteLength || b.byteLength > 2097152) throw Error();
+			for (const frame of readFrames(b)) {
+				if (closed) return;
+				const delta = validateFrame(frame);
+				if (frame.sid !== sid || !cur && frame.type !== 1) throw Error();
+				if (frame.type !== 1 && cur?.closed) continue;
+				if (frame.type === 1) openStream();
+				else if (frame.type === 2) acceptData(frame.payload);
+				else if (frame.type === 4) applyWindowGrant(delta);
+				else if (frame.type === 3) endStream(false);
+				else throw Error();
+			}
+		};
+
+		const sendFrame = (type, data = emptyBytes) => {
+			const out = encodeFrame(type, sid, data);
+			const st = type === 2 || type === 4 ? cur : null;
+			tx = tx.then(() => {
+				if (closed) throw Error();
+				if ((type === 2 || type === 4) && (!st || st.closed)) return;
+				sock.send(out);
+			});
+			return tx;
+		};
+
+		const openStream = () => {
+			if (closed) return;
+			if (cur) throw Error();
+			const st = { in: 4194304, out: 4194304, wake: null, closed: false, proxy: null, pItems: 0 };
+			st.proxy = createStream({
+				secret,
+				emit: b => emitDownstream(st, b),
+				onClose: () => {
+					if (!closed && !st.closed) endStream(true);
+				},
+			});
+			cur = st;
+		};
+
+		const acceptData = data => {
+			if (closed || cur?.closed) return;
+			const st = cur;
+			if (!st || st.closed) throw Error();
+			const n = data.byteLength;
+			if (n > st.in || st.pItems >= 16384) throw Error();
+			st.in -= n;
+			st.pItems++;
+			st.proxy.push(data).then(
+				accepted => {
+					releasePending(st);
+					if (closed || st.closed || accepted === false) return;
+					st.in += n;
+					const delta = new Uint8Array(4);
+					new DataView(delta.buffer).setUint32(0, n);
+					sendFrame(4, delta).catch(() => closeSession());
+				},
+				() => {
+					releasePending(st);
+					if (!closed && !st.closed) st.proxy.close();
+				},
+			).catch(() => closeSession());
+		};
+
+		const releasePending = st => {
+			if (st.closed) return;
+			st.pItems--;
+		};
+
+		const emitDownstream = async (st, b) => {
+			for (let o = 0; o < b.byteLength;) {
+				while (!closed && !st.closed && st.out === 0) await new Promise(ok => {
+					st.wake = ok;
+				});
+				if (closed || st.closed) throw Error();
+				const n = Math.min(65536, b.byteLength - o, st.out);
+				st.out -= n;
+				await sendFrame(2, b.subarray(o, o + n));
+				o += n;
+			}
+		};
+
+		const applyWindowGrant = n => {
+			if (closed || cur?.closed) return;
+			const st = cur;
+			if (!st || st.closed) throw Error();
+			st.out = Math.min(0xffffffff, st.out + n);
+			releaseWindow(st);
+		};
+
+		const stopStream = st => {
+			st.closed = true;
+			st.pItems = 0;
+			releaseWindow(st);
+			st.proxy.close();
+		};
+
+		const endStream = notify => {
+			if (closed || cur?.closed) return;
+			const st = cur;
+			if (!st) throw Error();
+			stopStream(st);
+			if (notify) sendFrame(3).then(() => closeSession(), () => closeSession());
+			else closeSession();
+		};
+
+		const closeSession = (code = 1000, reason = "") => {
+			if (closed) return;
+			closed = true;
+			if (cur) stopStream(cur);
+			cur = null;
+			try {
+				sock?.close(code, reason);
+			} catch {
+			}
+			onClose?.();
+			onClose = null;
+		};
+
+		return { attach, close: closeSession };
+	};
+
+	function renderPage(host, boot) {
+		const nonce = base64UrlEncode(randomBytes(18));
+		const page = `<script nonce="__NONCE__">
+(()=>{'use strict'; const origin=__ORIGIN__,boot=__BOOTSTRAP__;
+const aNonce=/^#android=([A-Za-z0-9_-]{43})$/.exec(location.hash)?.[1]??''; history.replaceState(null,'',location.pathname);
+let init=false,closed=false,port=null,token='',started=false,delSent=false; let qBytes=0,qItems=0;
+const lanes=new Map(),used=new Set(),qMax=33554432,iMax=16384,msgMax=2097152; const laneMax=8388608,laneItems=1024;
+const state=st=>port&&!closed&&port.postMessage({t:'status',state:st});
+const opts=(method,token,body,keepalive)=>({ method,body,keepalive:!!keepalive,mode:'same-origin',credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer', headers:{...(token&&{Authorization:'Bearer '+token}),...(body&&{'Content-Type':'application/octet-stream'})} });
+function check(v){ if(!(v instanceof ArrayBuffer)||!v.byteLength||v.byteLength>msgMax)throw Error(); const view=new DataView(v);let o=0,frames=0; while(o<v.byteLength){ if(v.byteLength-o<8||frames++>=4096)throw Error(); const type=view.getUint8(o),n=view.getUint32(o+4),end=o+8+n; if(n>1048576||end>v.byteLength||(type===2&&!n))throw Error(); o=end; } return v; }
+function split(v){ check(v);const view=new DataView(v),out=[];let o=0; while(o<v.byteLength){ const end=o+8+view.getUint32(o+4); out.push(o===0&&end===v.byteLength?v:v.slice(o,end));o=end; } return out; }
+function sid(v){const b=new Uint8Array(v);return (b[1]<<16)|(b[2]<<8)|b[3];}
+function hold(lane,v){ let buffered=0;for(const {ws} of lanes.values())buffered+=ws?.bufferedAmount??0; const own=lane.ws?.bufferedAmount??0; if(qBytes+buffered>qMax-v.byteLength||qItems>=iMax ||lane.bytes+own>laneMax-v.byteLength||lane.items>=laneItems)return false; qBytes+=v.byteLength;qItems++;lane.bytes+=v.byteLength;lane.items++;return true; }
+function free(lane,v){qBytes-=v.byteLength;qItems--;lane.bytes-=v.byteLength;lane.items--;}
+function fail(){ if(closed)return;state('failed');port?.postMessage({t:'close'});close(true); }
+function drop(){ if(delSent||!token)return;delSent=true; fetch(origin+'/api/v1/session',opts('DELETE',token,null,true)).catch(()=>{}); }
+function pump(lane){ const ws=lane.ws; if(closed||lane.done||!ws||ws.readyState!==WebSocket.OPEN||!lane.pending.length)return; if(ws.bufferedAmount>=msgMax){lane.timer ||= setTimeout(()=>{lane.timer=0;pump(lane);},10);return;} try{ const v=lane.pending.shift();ws.send(v);free(lane,v); port.postMessage({t:'traffic',up:v.byteLength,down:0}); if(lane.pending.length)queueMicrotask(()=>pump(lane)); }catch{fail();} }
+function push(v){ try{for(const frame of split(v))pushLane(frame);} catch{fail();} }
+function end(lane,notify){ if(lane.done)return;lane.done=true;if(lane.timer)clearTimeout(lane.timer); qBytes-=lane.bytes;qItems-=lane.items;lane.bytes=lane.items=0;lane.pending.length=0;lanes.delete(lane.id); try{lane.ws?.close();}catch{} if(notify&&port&&!closed){const frame=new ArrayBuffer(8),b=new Uint8Array(frame);b[0]=3;b[1]=lane.id>>>16;b[2]=lane.id>>>8;b[3]=lane.id;port.postMessage(frame,[frame]);} }
+function open(lane){ const target=origin.replace(/^https:/,'wss:')+'/api/v1/ws'; const ws=lane.ws=new WebSocket(target,'tproxy-lane-v1.'+token+'.'+lane.id);ws.binaryType='arraybuffer'; ws.onopen=()=>{if(closed||lane.done){ws.close();return;}lane.opened=true;state('connected');pump(lane);}; ws.onmessage=e=>{ if(closed||lane.done)return; try{ const frames=split(e.data); if(frames.some(frame=>sid(frame)!==lane.id))throw Error(); const ended=frames.some(frame=>new Uint8Array(frame)[0]===3); if(ended)lane.rClosed=true; port.postMessage({t:'traffic',up:0,down:e.data.byteLength});port.postMessage(e.data,[e.data]);state('connected'); if(ended)end(lane,false); }catch{fail();} }; ws.onerror=()=>{}; ws.onclose=()=>{if(closed||lane.done)return;if(!lane.opened){fail();return;}end(lane,!lane.lClosed&&!lane.rClosed);}; }
+function pushLane(v){ const id=sid(v),type=new Uint8Array(v)[0];let lane=lanes.get(id); if(!id)throw Error(); if(!lane&&(type===2||type===3||type===4))return; if(!lane){ if(type!==1||used.has(id)||lanes.size>=128||used.size>=4096)throw Error(); used.add(id);lane={id,ws:null,pending:[],bytes:0,items:0,timer:0,opened:false,done:false,lClosed:false,rClosed:false};lanes.set(id,lane); } if(lane.lClosed)return; if(type===3&&!lane.opened){end(lane,false);return;} if(!hold(lane,v))throw Error(); lane.pending.push(v);if(type===3)lane.lClosed=true; if(token){if(!lane.ws)open(lane);else pump(lane);} }
+async function create(first){ try{ state('connecting'); const res=await fetch(origin+'/api/v1/session',opts('POST',boot,first)); if(res.status!==200||res.headers.get('X-Carrier-Mode')!=='websocket-lanes')throw Error(); token=res.headers.get('X-Session-Token')??''; if(!token)throw Error(); const welcome=await res.arrayBuffer();check(welcome); if(closed){drop();return;} port.postMessage(welcome,[welcome]);state('connected'); for(const lane of lanes.values())if(!lane.ws)open(lane); }catch{fail();} }
+function close(notify){ if(closed)return;closed=true; for(const lane of [...lanes.values()])end(lane,false);used.clear(); if(notify)drop(); port?.close(); }
+function start(next){ init=true;port=next; port.onmessage=msg=>{ const data=msg.data; if(data instanceof ArrayBuffer){ if(!started){ try{check(data);}catch{fail();return;} started=true;create(data); }else push(data); }else if(data&&data.t==='close')close(true); }; port.start();state('connecting'); }
+addEventListener('message',e=>{ if(init||e.source!==parent||e.data===null||typeof e.data!=='object')return; const keys=Object.keys(e.data).sort(); if(keys.length!==2||keys[0]!=='t'||keys[1]!=='v'||e.data.t!=='tproxy-init'||e.data.v!==1||e.ports.length!==1)return; let src;try{src=new URL(e.origin);}catch{return;} if(src.protocol!=='http:'||src.hostname!=='127.0.0.1'||!src.port||src.origin!==e.origin)return; start(e.ports[0]); }); const android=globalThis.TelegramWebProxy;
+if(!init&&aNonce&&android&&typeof android.postMessage==='function'){ const aPort={onmessage:null,start(){},close(){android.onmessage=null;},postMessage(v){ if(v instanceof ArrayBuffer){for(const frame of split(v))android.postMessage(frame);} else android.postMessage(JSON.stringify(v)); }}; android.onmessage=e=>{ let data=e.data;if(typeof data==='string'){try{data=JSON.parse(data);}catch{return;}} aPort.onmessage?.({data}); }; start(aPort);android.postMessage(JSON.stringify({t:'tproxy-android-init',v:1,nonce:aNonce})); } addEventListener('pagehide',()=>close(true),{once:true}); })();
+</script>`
+			.replaceAll("__NONCE__", nonce)
+			.replace("__ORIGIN__", JSON.stringify(`https://${host}`))
+			.replace("__BOOTSTRAP__", JSON.stringify(String(boot)));
+		const csp = `default-src 'none'; base-uri 'none'; child-src 'none'; connect-src 'self' wss://${host}; font-src 'none'; form-action 'none'; frame-ancestors http://127.0.0.1:*; frame-src 'none'; img-src 'none'; manifest-src 'none'; media-src 'none'; object-src 'none'; script-src 'nonce-${nonce}'; style-src 'none'; worker-src 'none'; sandbox allow-same-origin allow-scripts`;
+		return { body: page, csp };
+	}
+
+	const handleRequest = async (req, secret, boot) => {
+		const url = new URL(req.url);
+		const { pathname: path, origin } = url;
+		const { method, headers } = req;
+
+		let cfg;
+		try {
+			const s = String(secret || "").trim();
+			const b = String(boot || "").trim();
+			if (!s || !b) throw Error();
+			cfg = { secret: s, key: parseSecret(s), boot: b };
+		} catch {
+			return ["/", "/api/v1/session", "/api/v1/ws"].includes(path) ? respond(null, 500) : respond();
+		}
+
+		if (path === "/" && (method === "GET" || method === "HEAD")) {
+			let host = null;
+			if (method === "GET") {
+				try {
+					host = await matchBridgeRequest(url, cfg.secret);
+				} catch {
+				}
+			}
+			if (host) {
+				const boot = await issueToken(cfg.boot, "bootstrap", Date.now() + 120000, randomBytes(12));
+				const page = renderPage(host, boot);
+				return new Response(page.body, {
+					status: 200,
+					headers: {
+						"Content-Type": "text/html; charset=utf-8",
+						"Content-Security-Policy": page.csp,
+						"Cache-Control": "no-store",
+						"Referrer-Policy": "no-referrer",
+						"X-Content-Type-Options": "nosniff",
+						"Permissions-Policy": "accelerometer=(), autoplay=(), camera=(), clipboard-read=(), clipboard-write=(), display-capture=(), encrypted-media=(), fullscreen=(), geolocation=(), gyroscope=(), hid=(), idle-detection=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), publickey-credentials-create=(), publickey-credentials-get=(), screen-wake-lock=(), serial=(), usb=(), web-share=(), xr-spatial-tracking=()",
+					},
+				});
+			}
+			return new Response(
+				method === "HEAD" ? null : "<!doctype html><meta charset=\"utf-8\"><title>Connection</title>",
+				{ status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } },
+			);
+		}
+
+		if (path === "/api/v1/session") {
+			const auth = /^Bearer ([^\s]+)$/.exec(headers.get("Authorization") || "")?.[1] ?? null;
+			if (method === "DELETE") {
+				if (!auth || !(await verifyToken(auth, cfg.boot, "session"))) return respond();
+				let lease = sessionLeases.get(auth);
+				if (!lease) sessionLeases.set(auth, lease = createLease(auth));
+				lease.deleted = true;
+				return respond(null, 204);
+			}
+			if (method !== "POST" || !auth ||
+				headers.get("Content-Type")?.trim().toLowerCase() !== "application/octet-stream") return respond();
+			if (!(auth === cfg.boot || (await verifyToken(auth, cfg.boot, "bootstrap")))) return respond();
+			try {
+				const body = new Uint8Array(await req.arrayBuffer());
+				if (body.byteLength !== 9 || body[0] !== 16 || body[1] || body[2] || body[3] ||
+					new DataView(body.buffer, body.byteOffset, body.byteLength).getUint32(4, false) !== 1 || body[8] !== 1) {
+					throw Error();
+				}
+				const token = await issueToken(cfg.boot, "session", Date.now() + 300000, randomBytes(12));
+				return new Response(encodeFrame(17, 0), {
+					status: 200,
+					headers: {
+						"Content-Type": "application/octet-stream",
+						"Cache-Control": "no-store",
+						"X-Session-Token": token,
+						"X-Carrier-Mode": "websocket-lanes",
+					},
+				});
+			} catch {
+				return respond();
+			}
+		}
+
+		if (path !== "/api/v1/ws" || method !== "GET" ||
+			headers.get("Upgrade")?.toLowerCase() !== "websocket" ||
+			headers.has("Origin") && headers.get("Origin") !== origin) {
+			return respond();
+		}
+
+		const offers = (headers.get("Sec-WebSocket-Protocol") ?? "").split(",").map(v => v.trim()).filter(Boolean);
+		const proto = offers.length === 1 ? offers[0] : null;
+		const parts = proto?.split(".") ?? [];
+		const [kind, token = "", id] = parts;
+		const sid = Number(id);
+		if (parts.length !== 3 || kind !== "tproxy-lane-v1" || !/^[1-9][0-9]{0,7}$/.test(id) ||
+			sid > 0xffffff || !(await verifyToken(token, cfg.boot, "session"))) {
+			return respond();
+		}
+
+		const now = Date.now();
+		for (const [key, candidate] of sessionLeases) {
+			if (candidate.expires <= now && !candidate.active.size) sessionLeases.delete(key);
+		}
+		let lease = sessionLeases.get(token);
+		if (!lease) {
+			if (sessionLeases.size >= 4096) return respond(null, 503);
+			sessionLeases.set(token, lease = createLease(token));
+		}
+		if (lease.deleted || lease.used.has(sid) || lease.active.size >= 128 || lease.used.size >= 4096) {
+			return respond(null, 409);
+		}
+		lease.used.add(sid);
+		lease.active.add(sid);
+
+		const sess = createSession({ secret: cfg.key, sid, lease, onClose: () => lease.active.delete(sid) });
+		const { 0: client, 1: server } = new WebSocketPair();
+		try {
+			sess.attach(server);
+		} catch {
+			sess.close();
+			return respond(null, 409);
+		}
+		return new Response(null, {
+			status: 101,
+			webSocket: client,
+			headers: { "Sec-WebSocket-Protocol": proto, "Sec-WebSocket-Extensions": "" },
+		});
+	};
+	return handleRequest;
+})();
 
 /*
 
@@ -33150,131 +34127,275 @@ async function htmlCustom() {
 	<html lang="en">
 	<head>
 	<meta charset="UTF-8">
-	<meta name="viewport" content="width=device-width, initial-scale=1.0">
-	<title>ET AI — Everything AI, Open Source</title>
-	<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script><style>*{margin:0;padding:0;box-sizing:border-box}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',sans-serif;background:#0a0a0b;color:#e4e4e7;line-height:1.6;-webkit-font-smoothing:antialiased}nav{display:flex;align-items:center;justify-content:space-between;padding:1.25rem 2rem;max-width:1200px;margin:0 auto}.logo{font-size:1.25rem;font-weight:700;color:#fff}.logo span{background:linear-gradient(135deg,#a855f7,#6366f1);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}.nav-links{display:flex;gap:2rem;list-style:none}.nav-links a{color:#a1a1aa;text-decoration:none;font-size:0.9rem;transition:color 0.2s}.nav-links a:hover{color:#fff}.btn{display:inline-flex;align-items:center;padding:0.6rem 1.4rem;border-radius:8px;font-size:0.9rem;font-weight:500;text-decoration:none;transition:all 0.2s;cursor:pointer}.btn-primary{background:linear-gradient(135deg,#a855f7,#6366f1);color:#fff}.btn-primary:hover{opacity:0.9;transform:translateY(-1px)}.btn-outline{border:1px solid #27272a;color:#e4e4e7}.btn-outline:hover{border-color:#52525b;background:#18181b}.btn-lg{padding:0.8rem 2rem;font-size:1rem;border-radius:10px}.hero{text-align:center;padding:6rem 2rem 4rem;max-width:800px;margin:0 auto;position:relative}.hero::before{content:'';position:absolute;top:-100px;left:50%;transform:translateX(-50%);width:600px;height:600px;background:radial-gradient(circle at center,rgba(168,85,247,0.12) 0%,transparent 70%);pointer-events:none}.badge{display:inline-block;padding:0.3rem 1rem;border-radius:20px;background:rgba(168,85,247,0.1);border:1px solid rgba(168,85,247,0.2);color:#c084fc;font-size:0.85rem;margin-bottom:1.5rem}.hero h1{font-size:3.2rem;font-weight:800;line-height:1.15;letter-spacing:-0.02em;margin-bottom:1.25rem;position:relative;z-index:1}.hero h1 .gradient{background:linear-gradient(135deg,#a855f7 20%,#6366f1 50%,#ec4899 80%);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}.hero p{font-size:1.15rem;color:#a1a1aa;max-width:560px;margin:0 auto 2rem;position:relative;z-index:1}.hero-actions{display:flex;gap:1rem;justify-content:center;flex-wrap:wrap;position:relative;z-index:1}.stats{display:flex;justify-content:center;gap:3rem;padding:3rem 2rem 4rem;max-width:600px;margin:0 auto}.stat{text-align:center}.stat-number{font-size:2rem;font-weight:700;background:linear-gradient(135deg,#a855f7,#6366f1);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}.stat-label{font-size:0.85rem;color:#71717a;margin-top:0.25rem}.features{max-width:1100px;margin:0 auto;padding:2rem 2rem 5rem}.features h2{text-align:center;font-size:1.8rem;font-weight:700;margin-bottom:0.5rem}.features-sub{text-align:center;color:#71717a;margin-bottom:3rem;font-size:0.95rem}.feature-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1.25rem}.feature-card{background:#0e0e10;border:1px solid #1c1c1f;border-radius:14px;padding:1.75rem;transition:border-color 0.25s,transform 0.25s}.feature-card:hover{border-color:#333;transform:translateY(-2px)}.feature-icon{width:42px;height:42px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:1.2rem;margin-bottom:1rem}.icon-purple{background:rgba(168,85,247,0.12);color:#a855f7}.icon-blue{background:rgba(99,102,241,0.12);color:#6366f1}.icon-pink{background:rgba(236,72,153,0.12);color:#ec4899}.icon-cyan{background:rgba(34,211,238,0.12);color:#22d3ee}.icon-emerald{background:rgba(52,211,153,0.12);color:#34d399}.icon-amber{background:rgba(251,191,36,0.12);color:#fbbf24}.feature-card h3{font-size:1.05rem;font-weight:600;margin-bottom:0.5rem;color:#fafafa}.feature-card p{font-size:0.88rem;color:#a1a1aa;line-height:1.55}.cta{text-align:center;padding:4rem 2rem;position:relative}.cta::before{content:'';position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:500px;height:200px;background:radial-gradient(ellipse at center,rgba(99,102,241,0.1) 0%,transparent 70%);pointer-events:none}.cta h2{font-size:1.6rem;font-weight:700;margin-bottom:0.75rem;position:relative;z-index:1}.cta p{color:#71717a;margin-bottom:1.5rem;position:relative;z-index:1}.cta .btn-primary{position:relative;z-index:1}footer{border-top:1px solid #1c1c1f;padding:2.5rem 2rem 3rem;text-align:center}.footer-powered{color:#52525b;font-size:0.85rem;margin-bottom:1.25rem}.footer-powered a{color:#a855f7;text-decoration:none;transition:color 0.2s}.footer-powered a:hover{color:#c084fc}.version-bar{display:inline-flex;align-items:center;gap:0.75rem;padding:0.6rem 1.25rem;background:#0c0c0e;border:1px solid #1c1c1f;border-radius:10px;font-family:'SF Mono','Fira Code','Fira Mono',Menlo,monospace;font-size:0.78rem;color:#52525b}.version-label{color:#3f3f46;font-size:0.7rem;text-transform:uppercase;letter-spacing:0.06em}.version-value{color:#a1a1aa;font-weight:500}.version-divider{width:1px;height:16px;background:#27272a;border-radius:1px}.version-group{display:flex;flex-direction:column;align-items:flex-start;gap:0.15rem}.live-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#22c55e;box-shadow:0 0 6px rgba(34,197,94,0.5);animation:pulse-dot 2s ease-in-out infinite;margin-right:0.35rem;vertical-align:middle}@keyframes pulse-dot{0%,100%{opacity:1}50%{opacity:0.4}}#turnstile-overlay{position:fixed;top:0;left:0;right:0;bottom:0;z-index:9999;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#0a0a0b;transition:opacity 0.6s ease}#turnstile-overlay.hidden{opacity:0;pointer-events:none}.overlay-content{text-align:center}.overlay-content .logo-big{font-size:2rem;font-weight:700;margin-bottom:0.5rem}.overlay-content .logo-big span{background:linear-gradient(135deg,#a855f7,#6366f1);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}.overlay-content .overlay-hint{color:#71717a;font-size:0.9rem;margin-bottom:2rem}#main-content{display:none}#main-content.visible{display:block;animation:fadeIn 0.6s ease}@keyframes fadeIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}@media (max-width:640px){.hero h1{font-size:2.2rem}.hero p{font-size:1rem}.stats{gap:1.5rem}.feature-grid{grid-template-columns:1fr}.nav-links{display:none}}</style></head>
+	<meta name="viewport" content="width=device-width,initial-scale=1.0">
+	<title>vHub | AI应用与Agent开发导航</title>
+	<link rel="preconnect" href="https://challenges.cloudflare.com" />
+	<link rel="preconnect" href="https://fonts.googleapis.com">
+	<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+	<link
+	href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap"
+	rel="stylesheet"><style>:root{--bg:#ffffff;--bg-subtle:#f8f9fb;--card-bg:#ffffff;--card-border:#e8eaee;--card-border-hover:#c8ccd4;--accent:#5b21b6;--accent-light:rgba(91,33,182,0.08);--accent-dim:rgba(91,33,182,0.4);--text-primary:#111111;--text-secondary:#3a3c42;--text-muted:#6b7078;--logo-bg:#ff9900;--footer-text:#a0a5ab;--font-sans:'Inter',system-ui,-apple-system,sans-serif;--font-mono:'JetBrains Mono',monospace}[data-theme="dark"]{--bg:#0a0a0b;--bg-subtle:#141416;--card-bg:#0e0e10;--card-border:#1c1c1f;--card-border-hover:#333;--accent:#a855f7;--accent-light:rgba(168,85,247,0.12);--accent-dim:rgba(168,85,247,0.4);--text-primary:#f0f0f2;--text-secondary:#a1a1aa;--text-muted:#71717a;--logo-bg:#7c3aed;--footer-text:#ffffff}@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0a0a0b;--bg-subtle:#141416;--card-bg:#0e0e10;--card-border:#1c1c1f;--card-border-hover:#333;--accent:#a855f7;--accent-light:rgba(168,85,247,0.12);--accent-dim:rgba(168,85,247,0.4);--text-primary:#f0f0f2;--text-secondary:#a1a1aa;--text-muted:#71717a;--logo-bg:#7c3aed;--footer-text:#ffffff}}*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text-primary);min-height:100vh;display:flex;flex-direction:column;font-family:var(--font-sans);-webkit-font-smoothing:antialiased}header{width:100%;max-width:1120px;margin:0 auto;padding:1rem 1.5rem;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--card-border)}.ph-logo{display:flex;align-items:center;font-family:var(--font-sans);font-size:2rem;font-weight:800;line-height:1}.ph-logo .logo-v{color:var(--accent);padding:2px 0}[data-theme="dark"] .ph-logo .logo-v{color:#ffffff}@media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .ph-logo .logo-v{color:#ffffff}}.ph-logo .logo-hub{color:#111111;background:#ff9900;padding:2px 8px;border-radius:4px;margin-left:2px}.header-right{display:flex;align-items:center;gap:1rem}.status-badge{display:flex;align-items:center}.status-dot{width:6px;height:6px;background:var(--accent);border-radius:50%;animation:pulse 2s infinite;flex-shrink:0}@keyframes pulse{0%,100%{opacity:0.4}50%{opacity:1}}.lang-wrapper{position:relative;display:flex;align-items:center}.header-right{display:flex;align-items:center;gap:12px}.lang-btn{width:24px;height:24px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--text-secondary);transition:color 0.2s ease;user-select:none}.lang-btn:hover{color:var(--accent)}.lang-btn svg{display:block}.lang-dropdown{position:absolute;top:calc(100% + 6px);right:0;background:var(--bg);border:1px solid var(--card-border);border-radius:8px;overflow:hidden;opacity:0;visibility:hidden;transform:translateY(-4px);transition:all 0.2s ease;z-index:100;min-width:100px;box-shadow:0 8px 24px rgba(0,0,0,0.06)}.lang-dropdown.open{opacity:1;visibility:visible;transform:translateY(0)}.lang-dropdown-item{padding:0.5rem 0.9rem;font-size:0.85rem;font-weight:500;cursor:pointer;display:flex;align-items:center;gap:0.5rem;color:var(--text-secondary);transition:all 0.1s ease}.lang-dropdown-item:hover{background:var(--bg-subtle);color:var(--text-primary)}.lang-dropdown-item.active{color:var(--accent);font-weight:600}.lang-dropdown-item .check{margin-left:auto;opacity:0}.lang-dropdown-item.active .check{opacity:1}.theme-btn{width:24px;height:24px;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:color 0.2s ease;user-select:none;color:var(--text-secondary)}.theme-btn:hover{color:var(--accent)}.theme-icon-sun,.theme-icon-moon{display:none}[data-theme="dark"] .theme-icon-moon,:root:not([data-theme="dark"]) .theme-icon-sun{display:block}@media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .theme-icon-moon{display:block}:root:not([data-theme="light"]) .theme-icon-sun{display:none}}.hero{max-width:720px;margin:6rem auto 4rem auto;text-align:center;padding:0 1.5rem}.hero-badge{display:inline-flex;align-items:center;gap:0.4rem;padding:0.3rem 0.8rem;border:1px solid var(--card-border);border-radius:6px;font-size:0.75rem;font-weight:600;color:var(--text-secondary);margin-bottom:1.5rem;letter-spacing:0.3px}.hero-badge .badge-dot{width:5px;height:5px;background:var(--accent);border-radius:50%}.hero h1{font-family:var(--font-sans);font-size:3.2rem;font-weight:800;margin-bottom:1.2rem;letter-spacing:-0.03em;line-height:1.15;color:var(--text-primary)}.hero h1 .highlight{color:var(--accent)}.hero p{color:var(--text-secondary);font-size:1.1rem;line-height:1.7;font-weight:400;max-width:560px;margin:0 auto}.container{max-width:1120px;width:100%;margin:0 auto;padding:0 1.5rem 5rem 1.5rem;flex-grow:1}.section-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:1.5rem}.grid-title{font-size:0.85rem;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:0.8px}.section-count{font-size:0.8rem;color:var(--text-muted);font-weight:500}.tools-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:1rem}.tool-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:10px;padding:1.5rem 1.5rem 1.5rem 1.5rem;text-decoration:none;color:inherit;transition:all 0.25s ease;display:flex;align-items:flex-start;gap:1rem}.tool-card:hover{border-color:var(--card-border-hover);background:var(--bg-subtle)}.card-icon{width:40px;height:40px;flex-shrink:0;display:flex;align-items:center;justify-content:center;border-radius:8px;background:var(--accent-light);font-size:1.2rem}.card-body{flex:1;min-width:0}.card-body-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:0.3rem}.tool-card h3{font-size:1rem;font-weight:700;color:var(--text-primary)}.go-arrow{font-size:0.85rem;color:var(--text-muted);transition:all 0.2s ease;opacity:0}.tool-card:hover .go-arrow{opacity:1;color:var(--accent)}.tool-card p{color:var(--text-secondary);font-size:0.85rem;line-height:1.5;font-weight:400}footer{width:100%;max-width:1120px;margin:0 auto;padding:1.5rem 1.5rem 2rem 1.5rem;display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--card-border);font-size:0.8rem;color:var(--footer-text)}footer p{order:1}.links-wrapper{display:flex;gap:0.75rem;order:2}.eco-link{color:var(--text-muted);text-decoration:none;font-size:0.8rem;font-weight:500;transition:color 0.2s ease}[data-theme="dark"] .eco-link{color:#ffffff}@media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .eco-link{color:#ffffff}}.eco-link:hover{color:var(--accent)}.eco-link span{font-size:0.65rem}html,body{height:100%}#turnstile-overlay{position:fixed !important;top:0 !important;left:0 !important;right:0 !important;bottom:0 !important;width:100vw !important;height:100vh !important;z-index:99999 !important;margin:0 !important;padding:0 !important;display:flex !important;flex-direction:column !important;align-items:flex-start !important;justify-content:flex-start !important;background:#ffffff !important;color:#111111 !important;transition:opacity 0.6s ease}#turnstile-overlay.hidden{opacity:0 !important;pointer-events:none !important}.overlay-content{text-align:left;max-width:700px;padding:5rem 3rem 5rem 6rem;color:#111111}.overlay-header{display:flex;align-items:center;gap:1.25rem;margin-bottom:1.75rem}.et-icon{width:48px;height:48px;flex-shrink:0}.overlay-content h1{font-size:2.4rem;font-weight:700;color:#1d1d1f;margin:0;white-space:nowrap;letter-spacing:-0.02em}.overlay-content h2{font-size:2rem;font-weight:700;color:#1d1d1f;margin-bottom:1rem;letter-spacing:-0.01em}.overlay-content p{font-size:1.05rem;color:#3a3c42;line-height:1.6;margin-bottom:2.5rem;white-space:nowrap}#main-content{display:none !important}#main-content.visible{display:block !important;animation:fadeIn 0.6s ease}@keyframes fadeIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}@media (max-width:768px){.hero{margin:4rem auto 3rem auto}.hero h1{font-size:2.2rem}.hero p{font-size:1rem}.tools-grid{grid-template-columns:1fr}.tool-card{padding:1.2rem}header{padding:0.8rem 1rem}footer{flex-direction:column;gap:0.8rem;text-align:center}footer p{order:2}.links-wrapper{order:1;justify-content:center;flex-wrap:wrap}}@media (max-width:480px){.hero h1{font-size:1.7rem}.status-badge{display:none}.ph-logo{font-size:1.3rem}}</style></head>
 	<body>
 	<!-- Turnstile verification overlay -->
 	<div id="turnstile-overlay">
 	<div class="overlay-content">
-	<div class="logo-big">ET<span>AI</span></div>
-	<p class="overlay-hint">请完成安全验证后访问页面</p>
-	<div class="cf-turnstile" data-sitekey="0x4AAAAAAD7Y-TXbwiA-HfYR" data-callback="onTurnstileSuccess"></div>
+	<div class="overlay-header">
+	<svg class="et-icon" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+	<defs>
+	<linearGradient id="et-grad" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+	<stop stop-color="#a855f7" />
+	<stop offset="1" stop-color="#6366f1" />
+	</linearGradient>
+	</defs>
+	<!-- Alien head -->
+	<ellipse cx="32" cy="34" rx="20" ry="18" fill="url(#et-grad)" />
+	<!-- Left eye -->
+	<ellipse cx="24" cy="30" rx="5" ry="8" fill="#fff" fill-opacity="0.85" />
+	<ellipse cx="24" cy="30" rx="2.5" ry="5" fill="#1d1d1f" />
+	<!-- Right eye -->
+	<ellipse cx="40" cy="30" rx="5" ry="8" fill="#fff" fill-opacity="0.85" />
+	<ellipse cx="40" cy="30" rx="2.5" ry="5" fill="#1d1d1f" />
+	<!-- Antennae -->
+	<path d="M26 18l-8-10" stroke="url(#et-grad)" stroke-width="3" stroke-linecap="round" />
+	<path d="M38 18l8-10" stroke="url(#et-grad)" stroke-width="3" stroke-linecap="round" />
+	<circle cx="18" cy="8" r="3" fill="url(#et-grad)" />
+	<circle cx="46" cy="8" r="3" fill="url(#et-grad)" />
+	</svg>
+	<h1>edt.vhub.ccwu.cc</h1>
+	</div>
+	<h2>正在进行安全验证</h2>
+	<p>本网站使用安全服务防护恶意自动程序。在验证您不是自动程序期间，将显示此页面。</p>
+	<div id="turnstile-widget"></div>
 	</div>
 	</div>
 	<!-- Main page content (hidden until Turnstile passes) -->
 	<div id="main-content">
-	<nav>
-	<div class="logo">ET<span>AI</span></div>
-	<ul class="nav-links">
-	<li><a href="#features">Features</a></li>
-	</ul>
-	<a class="btn btn-outline" href="https://github.com" target="_blank" rel="noopener">Get Started</a>
-	</nav>
+	<header>
+	<div class="ph-logo"><span class="logo-v">v</span><span class="logo-hub">Hub</span></div>
+	<div class="header-right">
+	<div class="status-badge">
+	<div class="status-dot"></div>
+	</div>
+	<div class="lang-wrapper">
+	<div class="lang-btn" onclick="toggleDropdown()">
+	<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+	stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+	<circle cx="12" cy="12" r="10" />
+	<path d="M2 12h20" />
+	<path
+	d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+	</svg>
+	</div>
+	<div class="lang-dropdown" id="langDropdown">
+	<div class="lang-dropdown-item active" data-lang="en" onclick="setLanguage('en')">
+	EN <span class="check">✓</span>
+	</div>
+	<div class="lang-dropdown-item" data-lang="zh" onclick="setLanguage('zh')">
+	中文 <span class="check">✓</span>
+	</div>
+	</div>
+	<div class="theme-btn" onclick="toggleTheme()" title="Toggle theme">
+	<svg class="theme-icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none"
+	stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+	<circle cx="12" cy="12" r="5" />
+	<path
+	d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
+	</svg>
+	<svg class="theme-icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none"
+	stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+	<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+	</svg>
+	</div>
+	</div>
+	</div>
+	</header>
 	<section class="hero">
-	<div class="badge">Open Source &amp; Free Forever</div>
+	<div class="hero-badge">
+	<span class="badge-dot"></span>
+	<span data-i18n="hero_badge">Next-Gen Intelligence Hub</span>
+	</div>
 	<h1>
-	Everything AI,<br>
-	<span class="gradient">right here.</span>
+	<span data-i18n="hero_title">Connect Without Limits,<br>Intelligence <span class="highlight">Without
+	Boundaries</span></span>
 	</h1>
-	<p>
-	An open source platform that unifies AI chat, image generation, text-to-speech,
-	and intelligent agents — all from a single, self-hosted dashboard.
-	</p>
-	<div class="hero-actions">
-	<a class="btn btn-primary btn-lg" href="https://github.com" target="_blank" rel="noopener">Get Started</a>
-	<a class="btn btn-outline btn-lg" href="#features">Explore Features</a>
-	</div>
+	<p data-i18n="hero_desc">An AI aggregation hub built for productivity enthusiasts. One-click access to
+	next-gen
+	Agent intelligences, immersive Chat conversations, and a universal productivity tool ecosystem.</p>
 	</section>
-	<div class="stats">
-	<div class="stat">
-	<div class="stat-number">30+</div>
-	<div class="stat-label">AI Models</div>
+	<main class="container">
+	<div class="section-header">
+	<span class="grid-title" data-i18n="grid_title">Featured Modules</span>
+	<span class="section-count">04</span>
 	</div>
-	<div class="stat">
-	<div class="stat-number">10+</div>
-	<div class="stat-label">AI Capabilities</div>
+	<div class="tools-grid">
+	<a href="#" class="tool-card">
+	<div class="card-icon">💬</div>
+	<div class="card-body">
+	<div class="card-body-top">
+	<h3 data-i18n="card1_title">Lightning Chat</h3>
+	<span class="go-arrow">→</span>
 	</div>
-	<div class="stat">
-	<div class="stat-number">500K</div>
-	<div class="stat-label">Daily Generations</div>
+	<p data-i18n="card1_desc">Multi-scenario intelligent interaction terminal with immersive
+	dialogue
+	and rapid multimedia response.</p>
 	</div>
+	</a>
+	<a href="#" class="tool-card">
+	<div class="card-icon">⚙️</div>
+	<div class="card-body">
+	<div class="card-body-top">
+	<h3 data-i18n="card2_title">Agent Development</h3>
+	<span class="go-arrow">→</span>
 	</div>
-	<section class="features" id="features">
-	<h2>One platform, every AI capability</h2>
-	<p class="features-sub">From text to image, voice to code — everything AI in a single pane of glass.</p>
-	<div class="feature-grid">
-	<div class="feature-card">
-	<div class="feature-icon icon-purple">&#128268;</div>
-	<h3>Unified API Gateway</h3>
-	<p>One API endpoint to rule them all. Route requests to any model provider — OpenAI, Anthropic, Google, or your own.</p>
+	<p data-i18n="card2_desc">Low-barrier automation. Customize digital employees with long-term
+	memory
+	and automated workflows.</p>
 	</div>
-	<div class="feature-card">
-	<div class="feature-icon icon-blue">&#128736;</div>
-	<h3>Model Playground</h3>
-	<p>Compare responses across models side-by-side. Tweak parameters, test prompts, and find the best fit for every task.</p>
+	</a>
+	<a href="#" class="tool-card">
+	<div class="card-icon">🛠️</div>
+	<div class="card-body">
+	<div class="card-body-top">
+	<h3 data-i18n="card3_title">Universal AI Toolbox</h3>
+	<span class="go-arrow">→</span>
 	</div>
-	<div class="feature-card">
-	<div class="feature-icon icon-pink">&#128452;</div>
-	<h3>Prompt Library</h3>
-	<p>Curated, versioned, and shareable prompt templates. Build once, reuse everywhere — with A/B testing built in.</p>
+	<p data-i18n="card3_desc">Copywriting, image processing, code assistance and other ready-to-use
+	productivity tools.</p>
 	</div>
-	<div class="feature-card">
-	<div class="feature-icon icon-cyan">&#128202;</div>
-	<h3>Usage Analytics</h3>
-	<p>Real-time cost tracking per model, per user, per project. Set budgets, get alerts, and never overspend.</p>
+	</a>
+	<a href="#" class="tool-card">
+	<div class="card-icon">✨</div>
+	<div class="card-body">
+	<div class="card-body-top">
+	<h3 data-i18n="card4_title">Smart Prompt Library</h3>
+	<span class="go-arrow">→</span>
 	</div>
-	<div class="feature-card">
-	<div class="feature-icon icon-emerald">&#128101;</div>
-	<h3>Team Workspaces</h3>
-	<p>Invite your team, set role-based permissions, and collaborate on prompts, agents, and knowledge bases together.</p>
+	<p data-i18n="card4_desc">Curated structured prompt matrix tested across multiple scenarios,
+	unlocking stronger potential.</p>
 	</div>
-	<div class="feature-card">
-	<div class="feature-icon icon-amber">&#128161;</div>
-	<h3>Fine-tuning Studio</h3>
-	<p>Upload datasets, run fine-tuning jobs, and deploy custom models — all without leaving the platform.</p>
+	</a>
 	</div>
-	</div>
-	</section>
-	<div class="cta">
-	<h2>Ready to own your AI stack?</h2>
-	<p>Clone the repo, plug in your API keys, and unlock every AI capability in under five minutes.</p>
-	<a class="btn btn-primary btn-lg" href="https://github.com" target="_blank" rel="noopener">View on GitHub</a>
-	</div>
+	</main>
 	<footer>
-	<p class="footer-powered">
-	Powered by
-	<a href="https://developers.cloudflare.com/pages/" target="_blank" rel="noopener">Cloudflare Pages</a>
-	</p>
-	<div class="version-bar">
-	<div class="version-group">
-	<span class="version-label">Build</span>
-	<span class="version-value">2026-11-08 18:11:24</span>
-	</div>
-	<span class="version-divider"></span>
-	<div class="version-group">
-	<span class="version-label"><span class="live-dot"></span>Live</span>
-	<span class="version-value" id="live-time"></span>
-	</div>
+	<p data-i18n="footer_text">\u00a9 2026 vHub</p>
+	<div class="links-wrapper">
+	<a href="https://dify.ai" target="_blank" class="eco-link">Dify.ai <span>↗</span></a>
+	<a href="https://coze.com" target="_blank" class="eco-link">Coze <span>↗</span></a>
+	<a href="https://claude.ai" target="_blank" class="eco-link">Claude <span>↗</span></a>
+	<a href="https://codex.pro" target="_blank" class="eco-link">Codex <span>↗</span></a>
 	</div>
 	</footer>
 	</div>
-	<!-- end #main-content -->
 	<script>
-	function onTurnstileSuccess(token) {
+	(function() {
+	var siteKey = window.__TURNSTILE_SITE_KEY__;
 	var overlay = document.getElementById('turnstile-overlay');
 	var content = document.getElementById('main-content');
+	if (!siteKey) {
 	overlay.classList.add('hidden');
 	content.classList.add('visible');
+	return;
 	}
-	(function () {
-	var el = document.getElementById('live-time');
-	function tick() {
-	el.textContent = new Date().toLocaleString();
+	window.onTurnstileReady = function() {
+	turnstile.render('#turnstile-widget', {
+	sitekey: siteKey,
+	callback: async function(token) {
+	console.log("Turnstile token: ", token);
+	overlay.classList.add('hidden');
+	content.classList.add('visible');
+	await fetch(window.location.pathname, {
+	method: 'POST',
+	headers: {
+	'X-Turnstile-Token': token,
+	'Content-Type': 'application/json'
 	}
-	tick();
-	setInterval(tick, 1000);
+	});
+	}
+	});
+	};
+	var s = document.createElement('script');
+	s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onTurnstileReady';
+	s.async = true;
+	s.defer = true;
+	document.head.appendChild(s);
 	})();
+	const i18n = {
+	en: {
+	hero_badge: 'Next-Gen Intelligence Hub',
+	hero_title: 'Connect Without Limits,<br>Intelligence <span class="highlight">Without Boundaries</span>',
+	hero_desc: 'An AI aggregation hub built for productivity enthusiasts. One-click access to next-gen Agent intelligences, immersive Chat conversations, and a universal productivity tool ecosystem.',
+	grid_title: 'Featured Modules',
+	card1_title: 'Lightning Chat',
+	card1_desc: 'Multi-scenario intelligent interaction terminal with immersive dialogue and rapid multimedia response.',
+	card2_title: 'Agent Development',
+	card2_desc: 'Low-barrier automation. Customize digital employees with long-term memory and automated workflows.',
+	card3_title: 'Universal AI Toolbox',
+	card3_desc: 'Copywriting, image processing, code assistance and other ready-to-use productivity tools.',
+	card4_title: 'Smart Prompt Library',
+	card4_desc: 'Curated structured prompt matrix tested across multiple scenarios, unlocking stronger potential.',
+	footer_text: '\u00a9 2026 vHub'
+	},
+	zh: {
+	hero_badge: '\u4e0b\u4e00\u4ee3\u667a\u80fd\u4e2d\u67a2',
+	hero_title: '\u8fde\u63a5\u65e0\u754c\uff0c<br>\u667a\u80fd<span class="highlight">\u65e0\u9650</span>',
+	hero_desc: '\u4e13\u4e3a\u6548\u7387\u6781\u5ba2\u6253\u9020\u7684 AI \u805a\u5408\u67a2\u7ebd\u3002\u5728\u8fd9\u91cc\u4e00\u952e\u89e6\u8fbe\u4e0b\u4e00\u4ee3 Agent \u667a\u80fd\u4f53\u3001\u6c89\u6d78\u5f0f Chat \u5bf9\u8bdd\u4e0e\u4e07\u80fd\u751f\u4ea7\u529b\u5e94\u7528\u5de5\u5177\u751f\u6001\u3002',
+	grid_title: '\u63a8\u8350\u529f\u80fd\u677f\u5757',
+	card1_title: '\u6781\u901f Chat \u5bf9\u8bdd',
+	card1_desc: '\u591a\u573a\u666f\u667a\u80fd\u4ea4\u4e92\u7ec8\u7aef\uff0c\u652f\u6301\u6c89\u6d78\u5f0f\u5bf9\u8bdd\u4e0e\u5feb\u901f\u591a\u5a92\u4f53\u54cd\u5e94\u3002',
+	card2_title: 'Agent \u667a\u80fd\u4f53\u5f00\u53d1',
+	card2_desc: '\u4f4e\u95e8\u69db\u81ea\u52a8\u5316\uff0c\u5b9a\u5236\u62e5\u6709\u957f\u671f\u8bb0\u5fc6\u4e0e\u81ea\u52a8\u5316\u5de5\u4f5c\u6d41\u7684\u6570\u5b57\u5458\u5de5\u3002',
+	card3_title: '\u4e07\u80fd AI \u5de5\u5177\u5e93',
+	card3_desc: '\u6587\u6848\u63d0\u70bc\u3001\u56fe\u50cf\u5904\u7406\u3001\u4ee3\u7801\u8f85\u52a9\u7b49\u5f00\u7bb1\u5373\u7528\u7684\u751f\u4ea7\u529b\u5de5\u5177\u3002',
+	card4_title: '\u667a\u80fd Prompt \u5e93',
+	card4_desc: '\u7cbe\u9009\u591a\u573a\u666f\u5b9e\u6d4b\u7684\u7ed3\u6784\u5316\u63d0\u793a\u8bcd\u77e9\u9635\uff0c\u4e00\u952e\u89e3\u9501\u66f4\u5f3a\u6f5c\u529b\u3002',
+	footer_text: '\u00a9 2026 vHub'
+	}
+	};
+	let currentLang = localStorage.getItem('vhub_lang') || 'en';
+	function applyLanguage(lang) {
+	const elements = document.querySelectorAll('[data-i18n]');
+	elements.forEach(el => {
+	const key = el.getAttribute('data-i18n');
+	if (i18n[lang] && i18n[lang][key]) {
+	el.innerHTML = i18n[lang][key];
+	}
+	});
+	document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+	document.querySelectorAll('.lang-dropdown-item').forEach(item => {
+	item.classList.toggle('active', item.getAttribute('data-lang') === lang);
+	});
+	currentLang = lang;
+	localStorage.setItem('vhub_lang', lang);
+	}
+	function setLanguage(lang) {
+	applyLanguage(lang);
+	closeDropdown();
+	}
+	function toggleDropdown() {
+	document.getElementById('langDropdown').classList.toggle('open');
+	}
+	function closeDropdown() {
+	document.getElementById('langDropdown').classList.remove('open');
+	}
+	document.addEventListener('click', function (e) {
+	const wrapper = document.querySelector('.lang-wrapper');
+	if (wrapper && !wrapper.contains(e.target)) {
+	closeDropdown();
+	}
+	});
+	applyLanguage(currentLang);
+	/* ===== THEME TOGGLE ===== */
+	const savedTheme = localStorage.getItem('vhub_theme');
+	if (savedTheme) {
+	document.documentElement.setAttribute('data-theme', savedTheme);
+	}
+	function toggleTheme() {
+	const root = document.documentElement;
+	const current = root.getAttribute('data-theme');
+	const next = current === 'dark' ? 'light' : 'dark';
+	root.setAttribute('data-theme', next);
+	localStorage.setItem('vhub_theme', next);
+	}
 	</script>
 	</body>
 	</html>`;
